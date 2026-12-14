@@ -40,8 +40,15 @@ def install(installer, path, meta=None, plugin=None, dry_run=False, auto_yes=Fal
     )
 
 
-def uninstall(installer, app, dry_run=False, keep_data=False, auto_yes=False):
-    return debpkg.uninstall(installer, app, dry_run=dry_run, keep_data=keep_data, auto_yes=auto_yes)
+def uninstall(installer, app, dry_run=False, keep_data=False, auto_yes=False, purge_data=False):
+    return debpkg.uninstall(
+        installer,
+        app,
+        dry_run=dry_run,
+        keep_data=keep_data,
+        auto_yes=auto_yes,
+        purge_data=purge_data,
+    )
 
 
 def rollback(installer, app, auto_yes=False, dry_run=False):

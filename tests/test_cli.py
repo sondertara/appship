@@ -1,3 +1,4 @@
+from appship import cli
 from appship.cli import build_parser, main
 
 
@@ -44,3 +45,24 @@ def test_install_requires_a_file(capsys):
     else:
         raise AssertionError("install without FILE should fail")
     assert "FILE" in capsys.readouterr().err
+
+
+def test_unexpected_error_is_reported_without_traceback(monkeypatch, capsys):
+    class Boom:
+        def __getattr__(self, name):
+            raise ValueError("boom")
+
+    monkeypatch.setattr(cli, "Context", lambda **kwargs: Boom())
+    assert cli.main(["list"]) == 1
+    err = capsys.readouterr().err
+    assert "未预期的错误" in err
+    assert "Traceback" not in err
+
+
+def test_uninstall_parses_purge_data():
+    parser = build_parser()
+    args = parser.parse_args(["uninstall", "orca", "--purge-data", "-n"])
+    assert args.purge_data is True
+    assert args.keep_data is False
+    args = parser.parse_args(["uninstall", "orca"])
+    assert args.purge_data is False

@@ -41,7 +41,10 @@ APPSHIP_BASE_URL=http://127.0.0.1:8000 sh install.sh   # mirror / local testing
 
 The installer downloads `appship.pyz`, verifies `SHA256SUMS`, installs it under
 `~/.local/share/appship/versions/<version>/`, and links `~/.local/bin/appship`.
-It never uses `sudo` and keeps user data on uninstall. For a development
+It never uses `sudo`. Uninstall removes app files plus same-named config/cache
+dirs only when appship can prove they belong to the app; directories that
+pre-date the install or are claimed by another installed application are kept
+and listed (override with `--purge-data`). For a development
 checkout, `APPSHIP_PYZ=dist/appship.pyz sh scripts/install.sh` works offline.
 
 ## Usage
@@ -53,6 +56,8 @@ appship list
 appship check
 appship upgrade
 appship uninstall antigravity
+appship uninstall antigravity --keep-data     # keep config/cache
+appship uninstall antigravity --purge-data    # also drop pre-existing same-name dirs (dangerous)
 appship rollback antigravity
 appship history antigravity
 appship repair
@@ -103,7 +108,7 @@ files in `~/local` alone.
 
 ## Plugins
 
-Built-in app plugins: `antigravity`, `wechat`, and `codebuddy`.
+Built-in app plugins: `antigravity`, `wechat`, `codebuddy`, and `zcode`.
 Built-in backend plugin: `deb` (deb → pacman), available only on Arch-family
 systems with `pacman`, `makepkg`, `bsdtar`, `fakeroot`, and `sudo`.
 

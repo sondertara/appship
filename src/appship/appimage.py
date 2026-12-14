@@ -2,6 +2,7 @@
 
 import json
 import os
+import posixpath
 import re
 import shutil
 import struct
@@ -58,6 +59,10 @@ def list_members(path):
 
 def read_member(path, member, limit=None):
     """Bytes of one archive member ('' when absent). `limit` caps how much is read."""
+    member = str(member)
+    norm = posixpath.normpath(member)
+    if member.startswith("-") or member.startswith("/") or norm == ".." or norm.startswith("../"):
+        return b""
     proc = subprocess.Popen(["7z", "e", "-so", path, member], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     try:
         data = proc.stdout.read(limit) if limit else proc.stdout.read()
@@ -262,7 +267,7 @@ def extract_metadata(app_path):
             chosen = max(icons, key=lambda t: t[1])
             meta["icon_ext"] = "svg" if chosen[2] else "png"
             with open(chosen[0], "rb") as fh:
-                meta["icon_data"] = fh.read()
+                meta["icon_data"] = fh.read(2 * 1024 * 1024)
     return meta
 
 

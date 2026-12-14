@@ -129,6 +129,14 @@ def default_pkgname(fields):
     return re.sub(r"[^a-z0-9@._+-]", "-", name).lstrip("-.") or "app"
 
 
+def validate_pkgname(name):
+    """A pacman package name must stay a single safe argument/path component."""
+    pkgname = str(name or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9@._+-]*", pkgname):
+        raise AppShipError(f"无效的 pacman 包名: {name!r}")
+    return pkgname
+
+
 # ==============================================================================
 # Dependency translation (Debian -> Arch), best effort
 # ==============================================================================
@@ -271,6 +279,7 @@ def build_from_deb(deb_path, plugin=None, dry_run=False, force_rebuild=False):
         if hasattr(mod, "deb_package_extra"):
             extra = mod.deb_package_extra(fields) or ""
 
+    pkgname = validate_pkgname(pkgname)
     build_dir = os.path.join(DEB_DIR, pkgname)
     desc = (fields.get("Description") or pkgname).split("\n", 1)[0].strip() + " (repacked from official .deb)"
     url = fields.get("Homepage") or "https://example.invalid"
@@ -532,7 +541,7 @@ def install(installer, deb_path, meta=None, plugin=None, dry_run=False, auto_yes
     desktop.notify("AppShip", f"🎉 {app_name} 已就绪 (v{pkgver})", icon=pkgname)
 
 
-def uninstall(installer, app, dry_run=False, keep_data=False, auto_yes=False):
+def uninstall(installer, app, dry_run=False, keep_data=False, auto_yes=False, purge_data=False):
     d = app.data
     pkg = app.pacman_pkg or app.id
     installed = bool(pacman_installed_versions([pkg]))
@@ -553,7 +562,11 @@ def uninstall(installer, app, dry_run=False, keep_data=False, auto_yes=False):
                 "category": "构建目录 (PKGBUILD / deb / 包文件)",
             }
         )
-    data_files = installer._data_files(app, keep_data, app.name, pkg, app.id, d.get("wm_class", ""))
+    data_files, skipped = installer._data_files(app, keep_data, app.name, pkg, app.id, d.get("wm_class", ""))
+    if purge_data:
+        forced = [i for i in skipped if not i.get("reason", "").startswith("由系统包 ")]
+        data_files += forced
+        skipped = [i for i in skipped if i not in forced]
     sections = [
         ("📦 1. appship 构建目录:", app_files),
         ("🗄️  2. 应用工作数据、配置与缓存:" + (" (已指定 --keep-data，跳过)" if keep_data else ""), data_files),
@@ -567,14 +580,14 @@ def uninstall(installer, app, dry_run=False, keep_data=False, auto_yes=False):
         print("❌ pacman 卸载未完成，已停止后续清理。")
         return False
 
-    installer._confirm_and_purge(app, sections, pids, dry_run, auto_yes, pre_remove=remove_pkg)
+    return installer._confirm_and_purge(app, sections, pids, dry_run, auto_yes, pre_remove=remove_pkg, skipped=skipped)
 
 
 def rollback(installer, app, auto_yes=False, dry_run=False):
     backup = app.data.get("backup_pkg")
     if not backup or not os.path.exists(backup):
         print(f"❌ '{app.name}' 没有可回滚的旧版本包。")
-        return
+        return False
     history = list(app.data.get("history", []))
     prev_version = next(
         (h["version"] for h in reversed(history) if h.get("version") != app.version),
@@ -583,17 +596,17 @@ def rollback(installer, app, auto_yes=False, dry_run=False):
     print(f"⏪ 正在将 '{app.name}' 回滚到 {os.path.basename(backup)} ...")
     if dry_run:
         print(f"   [Dry-run] 将执行 pacman -U {backup}")
-        return
+        return True
     if not confirm(
         f"❓ 确认回滚 '{app.name}' 到 {os.path.basename(backup)}?",
         default=False,
         auto_yes=auto_yes,
     ):
         print("❌ 已取消。")
-        return
+        return False
     if not pacman_install(backup, auto_yes=auto_yes):
         print("❌ pacman 安装未完成，回滚取消。")
-        return
+        return False
     m = re.search(r"-([^-]+)-\d+-[^-]+\.pkg\.tar\.[a-z0-9]+$", os.path.basename(backup))
     if m:
         prev_version = m.group(1)
@@ -602,6 +615,7 @@ def rollback(installer, app, auto_yes=False, dry_run=False):
     installer.registry.update(app.id, version=prev_version, history=history, **fields)
     desktop.refresh_desktop()
     print(f"✅ 回滚成功！当前版本: {prev_version}（再执行一次 'appship rollback {app.id}' 可撤销）")
+    return True
 
 
 def adopt(installer, pkgname, plugin_name=""):

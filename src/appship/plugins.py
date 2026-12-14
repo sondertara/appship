@@ -144,6 +144,9 @@ class Plugin:
     def hooks(self):
         return [name for name in HOOKS if callable(getattr(self.module, name, None))]
 
+    def has(self, hook):
+        return callable(getattr(self.module, hook, None))
+
     def call(self, hook, *args, required=False, **kwargs):
         fn = getattr(self.module, hook, None)
         if not callable(fn):
@@ -200,6 +203,11 @@ class PluginManager:
         if api_version != PLUGIN_API_VERSION:
             self.errors.append((name, PluginError(f"API_VERSION {api_version} != {PLUGIN_API_VERSION}")))
             return False
+        if getattr(module, "BACKEND", None):
+            missing = [hook for hook in ("analyze", "install") if not callable(getattr(module, hook, None))]
+            if missing:
+                self.errors.append((name, PluginError(f"backend 缺少必需钩子: {', '.join(missing)}")))
+                return False
         return True
 
     def _load_dir(self, directory, seen):
@@ -250,8 +258,21 @@ class PluginManager:
         self._availability = {}
         self._reasons = {}
         for plugin in self.plugins:
-            if plugin.backend:
-                self._backends.setdefault(plugin.backend, plugin)
+            if not plugin.backend:
+                continue
+            existing = self._backends.get(plugin.backend)
+            if existing is None:
+                self._backends[plugin.backend] = plugin
+                continue
+            if plugin.source == "user" and existing.source != "user":
+                self._backends[plugin.backend] = plugin
+                self.errors.append(
+                    (plugin.name, PluginError(f"backend {plugin.backend} 被用户插件覆盖: {existing.name}"))
+                )
+            elif plugin.source == existing.source:
+                self.errors.append(
+                    (plugin.name, PluginError(f"backend {plugin.backend} 与 {existing.name} 冲突，已忽略"))
+                )
         for plugin in self.plugins:
             if plugin.backend:
                 self._set_availability(plugin)
@@ -289,18 +310,32 @@ class PluginManager:
             return None
         return backend
 
+    def _runtime_error(self, plugin, exc):
+        self.errors.append((plugin.name, exc))
+        print(f"⚠️ 插件 {plugin.name} 运行失败: {exc}", file=sys.stderr)
+
     def backend_for_file(self, path, info=None):
         info = info or {}
         for backend in self.backends():
-            if backend.call("match_file", path, info):
-                return backend
+            if not backend.has("match_file"):
+                continue
+            try:
+                if backend.call("match_file", path, info, required=True):
+                    return backend
+            except PluginError as exc:
+                self._runtime_error(backend, exc)
         return None
 
     def for_app(self, app):
         candidates = [plugin for plugin in self.plugins if not plugin.backend and self.is_available(plugin)]
         for plugin in sorted(candidates, key=lambda p: -p.priority):
-            if plugin.call("match", app):
-                return plugin
+            if not plugin.has("match"):
+                continue
+            try:
+                if plugin.call("match", app, required=True):
+                    return plugin
+            except PluginError as exc:
+                self._runtime_error(plugin, exc)
         return None
 
     def for_file(self, path, info, include_backends=False):
@@ -308,8 +343,13 @@ class PluginManager:
             plugin for plugin in self.plugins if self.is_available(plugin) and (include_backends or not plugin.backend)
         ]
         for plugin in sorted(candidates, key=lambda p: -p.priority):
-            if plugin.call("match_file", path, info):
-                return plugin
+            if not plugin.has("match_file"):
+                continue
+            try:
+                if plugin.call("match_file", path, info, required=True):
+                    return plugin
+            except PluginError as exc:
+                self._runtime_error(plugin, exc)
         return None
 
     def sync_registry(self, registry):
@@ -350,7 +390,7 @@ class PluginManager:
 
     def warn_errors(self):
         for fname, exc in self.errors:
-            print(f"⚠️ 插件 {fname} 加载失败: {exc!r}", file=sys.stderr)
+            print(f"⚠️ 插件 {fname} 错误: {exc!r}", file=sys.stderr)
 
     def get(self, name):
         return next((p for p in self.plugins if p.name == name), None)

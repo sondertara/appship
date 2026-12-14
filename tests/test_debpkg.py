@@ -37,3 +37,21 @@ def test_available_and_match_file():
     assert isinstance(available, bool)
     assert debpkg.match_file("/tmp/Foo.deb") == available
     assert debpkg.match_file("/tmp/Foo.AppImage") is False
+
+
+def test_validate_pkgname_rejects_path_and_option_names():
+    import pytest
+
+    from appship.util import AppShipError
+
+    assert debpkg.validate_pkgname("codebuddy-cn") == "codebuddy-cn"
+    for bad in ["../x", "a/b", "-R", "", "foo bar"]:
+        with pytest.raises(AppShipError):
+            debpkg.validate_pkgname(bad)
+
+
+def test_rollback_without_backup_returns_false():
+    from types import SimpleNamespace
+
+    app = SimpleNamespace(name="Demo", version="1.0", data={})
+    assert debpkg.rollback(None, app) is False

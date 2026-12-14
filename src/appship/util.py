@@ -2,10 +2,15 @@
 
 import base64
 import hashlib
+import http.client
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
+import threading
+import time
 import unicodedata
 import urllib.error
 import urllib.parse
@@ -23,6 +28,10 @@ from .config import FOREIGN_ARCH_RE, HOST_ARCH_RE
 
 class AppShipError(RuntimeError):
     """Expected failure with a user-facing message."""
+
+
+class GitHubRateLimitError(AppShipError):
+    """GitHub API rate limit exceeded."""
 
 
 # ==============================================================================
@@ -89,26 +98,29 @@ def confirm(msg, default=True, auto_yes=False):
 # ==============================================================================
 # Versions
 # ==============================================================================
-_ARCH_SUFFIX_RE = re.compile(
-    r"[-_.](?:(?:linux|gnu|glibc|musl)[-_])?"
-    r"(?:x86_64|x86-64|amd64|x64|arm64|aarch64|armv7l|armhf|i386|i686)"
-    r"(?:[-_](?:linux|gnu|glibc|musl))?$",
+_BUILD_SUFFIX_RE = re.compile(
+    r"[-_.](?:linux|gnu|glibc|musl|appimage|unsigned|signed|portable|static|noarch|any|"
+    r"x86[-_]?64|amd64|x64|arm64|aarch64|armv7l|armhf|i386|i686)$",
     re.I,
 )
 
 
 def clean_version(raw):
-    """Normalise a version string: strip a leading 'v', arch/OS suffixes and stray separators."""
+    """Normalise a version string: strip a leading 'v' and trailing OS/arch/build suffixes."""
     if not raw:
         return "unknown"
     v = str(raw).strip()
     v = re.sub(r"^(?:version|ver)[\s:=]*", "", v, flags=re.I)
     if len(v) > 1 and v[0] in "vV" and v[1].isdigit():
         v = v[1:]
-    v = _ARCH_SUFFIX_RE.sub("", v)
-    v = re.sub(r"[-_.](?:linux|appimage)$", "", v, flags=re.I)
-    v = v.strip("-_. ")
-    return v or "unknown"
+    # Release files append these in varying order after the actual version, e.g.
+    # "0.2.3-alpha.3-linux-x86_64-unsigned" -> "0.2.3-alpha.3".
+    while True:
+        stripped = _BUILD_SUFFIX_RE.sub("", v)
+        if stripped == v:
+            break
+        v = stripped
+    return v.strip("-_. ") or "unknown"
 
 
 def version_from_tag(tag):
@@ -145,6 +157,36 @@ def _canonical_date_version(v):
     return v
 
 
+_PRE_RELEASE_RANK = {
+    "dev": 0,
+    "nightly": 0,
+    "canary": 0,
+    "insider": 0,
+    "alpha": 1,
+    "a": 1,
+    "beta": 2,
+    "b": 2,
+    "rc": 3,
+    "c": 3,
+    "pre": 3,
+    "preview": 3,
+}
+
+
+def _fallback_version_key(v):
+    """PEP 440-ish key used when `packaging` is unavailable (e.g. inside appship.pyz)."""
+    release, pre = [], []
+    for token in re.findall(r"\d+|[A-Za-z]+", v):
+        if token.isdigit() and not pre:
+            release.append(int(token))
+        elif token.isdigit():
+            pre.append((1, 0, int(token)))
+        else:
+            low = token.lower()
+            pre.append((0, _PRE_RELEASE_RANK.get(low, 4), low))
+    return tuple(release), (0, tuple(pre)) if pre else (1, ())
+
+
 def compare_versions(v1, v2):
     """Return 1 / 0 / -1. 'unknown' always sorts lowest."""
     v1 = _canonical_date_version(clean_version(v1)) if v1 else "unknown"
@@ -162,15 +204,13 @@ def compare_versions(v1, v2):
         except (InvalidVersion, TypeError):
             pass
 
-    def tokens(v):
-        return [
-            (0, int(t)) if t.isdigit() else (1, t.lower())
-            for t in re.split(r"(\d+)", v)
-            if t not in ("", ".", "-", "_")
-        ]
-
-    t1, t2 = tokens(v1), tokens(v2)
-    return (t1 > t2) - (t1 < t2)
+    r1, pre1 = _fallback_version_key(v1)
+    r2, pre2 = _fallback_version_key(v2)
+    # "1.2" and "1.2.0" are the same release, as in PEP 440.
+    width = max(len(r1), len(r2))
+    key1 = (r1 + (0,) * (width - len(r1)), pre1)
+    key2 = (r2 + (0,) * (width - len(r2)), pre2)
+    return (key1 > key2) - (key1 < key2)
 
 
 def is_prerelease_version(v):
@@ -213,37 +253,116 @@ def pick_asset(names, ext, hint=""):
 # ==============================================================================
 # HTTP
 # ==============================================================================
-def _github_token():
-    return os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or ""
+_GH_CLI_TOKEN_UNSET = object()
+_gh_cli_token_cache = _GH_CLI_TOKEN_UNSET
+_gh_cli_token_lock = threading.Lock()
 
 
-def http_request(url, headers=None, timeout=20, limit=None, method="GET"):
-    """HTTPS request. Returns (status, body_bytes, response_headers). 204/304/404 do not raise."""
+def _gh_cli_token():
+    """Return cached token from `gh auth token` if `gh` is installed and signed in."""
+    global _gh_cli_token_cache
+    with _gh_cli_token_lock:
+        if _gh_cli_token_cache is not _GH_CLI_TOKEN_UNSET:
+            return _gh_cli_token_cache
+        gh = shutil.which("gh")
+        token = ""
+        if gh:
+            try:
+                res = subprocess.run(
+                    [gh, "auth", "token"],
+                    capture_output=True,
+                    text=True,
+                    timeout=3,
+                    check=False,
+                )
+                if res.returncode == 0 and res.stdout.strip():
+                    token = res.stdout.strip().splitlines()[0].strip()
+            except (OSError, subprocess.SubprocessError):
+                token = ""
+        _gh_cli_token_cache = token
+        return token
+
+
+def github_token():
+    """Resolve a GitHub token from env vars or `gh auth token`."""
+    return (os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or "").strip() or _gh_cli_token()
+
+
+def _is_github_rate_limit(exc, hdrs_lower, has_auth):
+    if exc.code == 429:
+        return True
+    if hdrs_lower.get("x-ratelimit-remaining", "").strip() == "0" or "retry-after" in hdrs_lower:
+        return True
+    body_low = ""
+    if getattr(exc, "fp", None) is not None:
+        try:
+            body_low = exc.read(4096).decode("utf-8", "replace").lower()
+        except (OSError, http.client.HTTPException):
+            body_low = ""
+    if "rate limit" in body_low:
+        return True
+    return not has_auth and not body_low and "x-ratelimit-remaining" not in hdrs_lower
+
+
+def _http_send(url, headers=None, timeout=20, limit=None, method="GET"):
+    """HTTPS request returning (status, final_url, body_bytes, response_headers)."""
     if not isinstance(url, str) or not url.startswith("https://"):
         raise AppShipError(f"不是 https 地址: {url}")
     hdrs = {"User-Agent": "appship"}
     host = urllib.parse.urlparse(url).hostname or ""
-    if host == "api.github.com" and _github_token():
-        hdrs["Authorization"] = f"Bearer {_github_token()}"
+    token = github_token() if host == "api.github.com" else ""
+    if token:
+        hdrs["Authorization"] = f"Bearer {token}"
     if headers:
         hdrs.update(headers)
-    req = urllib.request.Request(url, headers=hdrs, method=method)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            if not resp.geturl().startswith("https://"):
-                raise AppShipError("请求被重定向到非 https 地址")
-            body = b"" if method == "HEAD" else (resp.read(limit) if limit else resp.read())
-            return getattr(resp, "status", 200), body, dict(resp.headers.items())
-    except urllib.error.HTTPError as exc:
-        if exc.code in (204, 304, 404):
-            return exc.code, b"", dict(exc.headers.items()) if exc.headers else {}
-        if exc.code == 403 and host == "api.github.com":
-            raise AppShipError("GitHub API 被限流（可设置 GITHUB_TOKEN 环境变量）") from exc
-        raise AppShipError(f"HTTP {exc.code}: {url}") from exc
-    except urllib.error.URLError as exc:
-        raise AppShipError(f"网络请求失败: {exc.reason}") from exc
-    except TimeoutError as exc:
-        raise AppShipError("网络请求超时") from exc
+
+    attempts = 2 if method in ("GET", "HEAD") else 1
+    for attempt in range(attempts):
+        req = urllib.request.Request(url, headers=hdrs, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                final_url = resp.geturl()
+                if not final_url.startswith("https://"):
+                    raise AppShipError("请求被重定向到非 https 地址")
+                body = b"" if method == "HEAD" else (resp.read(limit) if limit else resp.read())
+                return getattr(resp, "status", 200), final_url, body, dict(resp.headers.items())
+        except urllib.error.HTTPError as exc:
+            if exc.code in (204, 304, 404):
+                final_url = exc.geturl() or url
+                return exc.code, final_url, b"", dict(exc.headers.items()) if exc.headers else {}
+            if host == "api.github.com" and exc.code in (403, 429):
+                hdrs_lower = {k.lower(): v for k, v in exc.headers.items()} if exc.headers else {}
+                if _is_github_rate_limit(exc, hdrs_lower, has_auth=bool(token or "Authorization" in hdrs)):
+                    raise GitHubRateLimitError(
+                        "GitHub API 被限流（可设置 GITHUB_TOKEN 环境变量，或执行 gh auth login）"
+                    ) from exc
+            raise AppShipError(f"HTTP {exc.code}: {url}") from exc
+        except urllib.error.URLError as exc:
+            if attempt + 1 < attempts:
+                continue
+            raise AppShipError(f"网络请求失败: {exc.reason}") from exc
+        except TimeoutError as exc:
+            if attempt + 1 < attempts:
+                continue
+            raise AppShipError("网络请求超时") from exc
+        except (OSError, http.client.HTTPException) as exc:  # e.g. reset during resp.read()
+            if attempt + 1 < attempts:
+                continue
+            raise AppShipError(f"网络请求失败: {exc}") from exc
+
+
+def http_request(url, headers=None, timeout=20, limit=None, method="GET"):
+    """HTTPS request. Returns (status, body_bytes, response_headers). 204/304/404 do not raise."""
+    status, _final_url, body, resp_headers = _http_send(
+        url, headers=headers, timeout=timeout, limit=limit, method=method
+    )
+    return status, body, resp_headers
+
+
+def http_final_url(url, timeout=20):
+    """Resolve redirects via HEAD; returns (status, final_url)."""
+    status, final_url, _body, _headers = _http_send(url, timeout=timeout, method="HEAD")
+    return status, final_url
 
 
 def http_json(url, headers=None, timeout=20):
@@ -294,52 +413,125 @@ def file_digest(path, algo="sha256"):
     return h.hexdigest()
 
 
-def download(url, dest_dir, filename=None, checksums=None):
-    """Download `url` into dest_dir via a .part file, verifying any {'sha256'|'sha512'|'md5': value}."""
+_DOWNLOAD_RETRY_DELAY = 0.25
+_CONTENT_RANGE_RE = re.compile(r"^bytes\s+(\d+)-(\d+)/(\d+|\*)$", re.I)
+
+
+def _header_value(headers, name):
+    if not headers:
+        return ""
+    if hasattr(headers, "get"):
+        val = headers.get(name)
+        if val is not None:
+            return str(val)
+    target = name.lower()
+    for k, v in getattr(headers, "items", lambda: ())():
+        if str(k).lower() == target:
+            return str(v)
+    return ""
+
+
+def _parse_content_range(value):
+    m = _CONTENT_RANGE_RE.match((value or "").strip())
+    if not m:
+        return None
+    start, end = int(m.group(1)), int(m.group(2))
+    total = int(m.group(3)) if m.group(3) != "*" else 0
+    return start, end, total
+
+
+def download(url, dest_dir, filename=None, checksums=None, retries=3):
+    """Download `url` into dest_dir via a .part file with retries, Range resume and checksum verification."""
     if not isinstance(url, str) or not url.startswith("https://"):
         raise AppShipError("下载地址不是 https")
     name = filename or os.path.basename(urllib.parse.unquote(urllib.parse.urlparse(url).path)) or "download"
     name = re.sub(r"[^\w.+\-]", "_", name)
     os.makedirs(dest_dir, exist_ok=True)
     dest = os.path.join(dest_dir, name)
-    part = dest + ".part"
+    part = f"{dest}.{os.getpid()}.part"
 
     wanted = {a: normalise_digest(a, v) for a, v in (checksums or {}).items() if v}
     wanted = {a: v for a, v in wanted.items() if v}
-    hashers = {a: hashlib.new(a) for a in wanted}
+    attempts = max(1, int(retries))
+    tty = sys.stdout.isatty()
+    printed_progress = False
 
-    req = urllib.request.Request(url, headers={"User-Agent": "appship"})
     try:
-        with urllib.request.urlopen(req, timeout=60) as resp, open(part, "wb") as out:
-            if not resp.geturl().startswith("https://"):
-                raise AppShipError("下载被重定向到非 https 地址")
-            total = int(resp.headers.get("Content-Length") or 0)
-            done, last_pct = 0, -1
-            tty = sys.stdout.isatty()
-            while True:
-                chunk = resp.read(1 << 20)
-                if not chunk:
-                    break
-                out.write(chunk)
-                for h in hashers.values():
-                    h.update(chunk)
-                done += len(chunk)
-                pct = done * 100 // total if total else -1
-                if tty and pct != last_pct:
-                    tail = f" / {format_size(total)}" if total else ""
-                    head = f"{pct:3d}% " if total else ""
-                    print(f"\r   ⬇ {head}{format_size(done)}{tail}   ", end="", flush=True)
-                    last_pct = pct
-            if tty:
-                print()
+        for attempt in range(attempts):
+            existing = os.path.getsize(part) if os.path.exists(part) else 0
+            hdrs = {"User-Agent": "appship"}
+            if existing > 0:
+                hdrs["Range"] = f"bytes={existing}-"
+            req = urllib.request.Request(url, headers=hdrs)
+            try:
+                with urllib.request.urlopen(req, timeout=60) as resp:
+                    if not resp.geturl().startswith("https://"):
+                        raise AppShipError("下载被重定向到非 https 地址")
+                    status = getattr(resp, "status", 200)
+                    content_len = int(_header_value(resp.headers, "Content-Length") or 0)
+                    resuming = False
+                    total = content_len
+                    if existing > 0 and status == 206:
+                        cr = _parse_content_range(_header_value(resp.headers, "Content-Range"))
+                        if cr is not None and cr[0] != existing:
+                            _remove_quietly(part)
+                            raise OSError(f"Content-Range 起始偏移不匹配 ({cr[0]} != {existing})")
+                        resuming = True
+                        if cr is not None and cr[2]:
+                            total = cr[2]
+                        elif content_len:
+                            total = existing + content_len
+                    mode = "ab" if resuming else "wb"
+                    done = existing if resuming else 0
+                    last_pct = -1
+                    with open(part, mode) as out:
+                        while True:
+                            chunk = resp.read(1 << 20)
+                            if not chunk:
+                                break
+                            out.write(chunk)
+                            done += len(chunk)
+                            pct = done * 100 // total if total else -1
+                            if tty and pct != last_pct:
+                                tail = f" / {format_size(total)}" if total else ""
+                                head = f"{pct:3d}% " if total else ""
+                                print(f"\r   ⬇ {head}{format_size(done)}{tail}   ", end="", flush=True)
+                                printed_progress = True
+                                last_pct = pct
+                    if total > 0 and done < total:
+                        raise http.client.IncompleteRead(b"", total - done)
+                break
+            except urllib.error.HTTPError as exc:
+                if exc.code == 416 and existing > 0 and attempt + 1 < attempts:
+                    _remove_quietly(part)
+                    continue
+                if exc.code in (429, 500, 502, 503, 504) and attempt + 1 < attempts:
+                    if _DOWNLOAD_RETRY_DELAY:
+                        time.sleep(_DOWNLOAD_RETRY_DELAY * (attempt + 1))
+                    continue
+                raise AppShipError(f"下载失败: HTTP {exc.code}") from exc
+            except urllib.error.URLError as exc:
+                if attempt + 1 < attempts:
+                    if _DOWNLOAD_RETRY_DELAY:
+                        time.sleep(_DOWNLOAD_RETRY_DELAY * (attempt + 1))
+                    continue
+                raise AppShipError(f"下载失败: {getattr(exc, 'reason', exc)}") from exc
+            except (OSError, http.client.HTTPException) as exc:
+                if attempt + 1 < attempts:
+                    if _DOWNLOAD_RETRY_DELAY:
+                        time.sleep(_DOWNLOAD_RETRY_DELAY * (attempt + 1))
+                    continue
+                raise AppShipError(f"下载失败: {exc}") from exc
+
+        if printed_progress:
+            print()
         for algo, expect in wanted.items():
-            got = hashers[algo].hexdigest()
+            got = file_digest(part, algo)
             if got != expect:
                 raise AppShipError(f"{algo} 校验失败 (期望 {expect[:16]}…, 实际 {got[:16]}…)")
-    except urllib.error.URLError as exc:
-        _remove_quietly(part)
-        raise AppShipError(f"下载失败: {getattr(exc, 'reason', exc)}") from exc
     except BaseException:
+        if printed_progress:
+            print()
         _remove_quietly(part)
         raise
     os.replace(part, dest)

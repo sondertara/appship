@@ -8,6 +8,7 @@ import platform
 import re
 import shutil
 import sys
+import traceback
 
 from . import __version__, appimage
 from .checks import UpdateChecker
@@ -27,7 +28,7 @@ from .config import (
 from .installer import Installer, file_kind
 from .migrate import migrate
 from .plugins import PluginManager
-from .registry import AppRegistry
+from .registry import AppRegistry, RegistryLock
 from .repair import repair
 from .util import AppShipError, format_size, http_head
 
@@ -196,8 +197,8 @@ def cmd_install(args, ctx):
         targets.append(path)
     if any(file_kind(t) == "appimage" for t in targets) and not appimage.have_7z():
         print("⚠️  未检测到 7z 命令，AppImage 图标与元数据解析将受限 (sudo pacman -S 7zip)", file=sys.stderr)
-    ctx.installer.process_files(targets, dry_run=args.dry_run, force=args.force, auto_yes=args.yes)
-    return 0
+    failed = ctx.installer.process_files(targets, dry_run=args.dry_run, force=args.force, auto_yes=args.yes)
+    return 1 if failed else 0
 
 
 def cmd_scan(args, ctx):
@@ -213,8 +214,8 @@ def cmd_scan(args, ctx):
     print(f"📥 从 {directory} 读取到 {len(targets)} 个文件...")
     if any(file_kind(t) == "appimage" for t in targets) and not appimage.have_7z():
         print("⚠️  未检测到 7z 命令，AppImage 图标与元数据解析将受限 (sudo pacman -S 7zip)", file=sys.stderr)
-    ctx.installer.process_files(targets, dry_run=args.dry_run, force=args.force, auto_yes=args.yes)
-    return 0
+    failed = ctx.installer.process_files(targets, dry_run=args.dry_run, force=args.force, auto_yes=args.yes)
+    return 1 if failed else 0
 
 
 def cmd_list(args, ctx):
@@ -274,18 +275,24 @@ def cmd_upgrade(args, ctx):
     if args.app and not ctx.registry.find(args.app):
         print(f"❌ 未找到应用: {args.app}", file=sys.stderr)
         return 1
-    ctx.installer.upgrade(ctx.checker, args.app, dry_run=args.dry_run, auto_yes=args.yes)
-    return 0
+    failed = ctx.installer.upgrade(ctx.checker, args.app, dry_run=args.dry_run, auto_yes=args.yes)
+    return 1 if failed else 0
 
 
 def cmd_uninstall(args, ctx):
-    ctx.installer.uninstall(args.app, dry_run=args.dry_run, keep_data=args.keep_data, auto_yes=args.yes)
-    return 0
+    ok = ctx.installer.uninstall(
+        args.app,
+        dry_run=args.dry_run,
+        keep_data=args.keep_data,
+        auto_yes=args.yes,
+        purge_data=args.purge_data,
+    )
+    return 0 if ok else 1
 
 
 def cmd_rollback(args, ctx):
-    ctx.installer.rollback(args.app, auto_yes=args.yes, dry_run=args.dry_run)
-    return 0
+    ok = ctx.installer.rollback(args.app, auto_yes=args.yes, dry_run=args.dry_run)
+    return 0 if ok else 1
 
 
 def cmd_history(args, ctx):
@@ -520,6 +527,11 @@ def build_parser():
     sp.add_argument("app", metavar="APP")
     sp.add_argument("-n", "--dry-run", action="store_true", help="只显示将清理的内容")
     sp.add_argument("--keep-data", action="store_true", help="保留用户数据与配置")
+    sp.add_argument(
+        "--purge-data",
+        action="store_true",
+        help="连安装前已存在/被其他软件声明的同名目录一并删除（危险）",
+    )
     sp.add_argument("-y", "--yes", action="store_true", help="跳过确认提示")
     sp.set_defaults(func=cmd_uninstall)
 
@@ -595,10 +607,22 @@ def main(argv=None):
 
     ctx = Context(no_plugins=args.no_plugins)
     try:
-        return args.func(args, ctx)
+        with RegistryLock(VERSIONS_DB_PATH):
+            return args.func(args, ctx)
     except AppShipError as exc:
         print(f"❌ {exc}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
         print("\n已中断。", file=sys.stderr)
         return 130
+    except BrokenPipeError:
+        try:
+            sys.stdout.close()
+        except OSError:
+            pass
+        return 0
+    except Exception as exc:
+        if getattr(args, "verbose", False):
+            traceback.print_exc()
+        print(f"❌ 未预期的错误: {exc!r}", file=sys.stderr)
+        return 1

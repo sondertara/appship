@@ -4,7 +4,7 @@ from appship.plugins import PluginManager
 def test_builtin_plugins_load(tmp_path):
     manager = PluginManager(plugins_dirs=[str(tmp_path)])
     names = {p.name for p in manager.plugins}
-    assert {"antigravity", "codebuddy", "wechat", "deb"} <= names
+    assert {"antigravity", "codebuddy", "wechat", "zcode", "deb"} <= names
     antigravity = manager.get("antigravity")
     assert antigravity is not None
     assert antigravity.source == "builtin"
@@ -84,3 +84,23 @@ def test_antigravity_plugin_separates_stable_and_insiders_id(tmp_path):
         plugin.call("app_id", {"app_name": "Antigravity - Insiders", "version": "1.0.20261103110059"})
         == "antigravity-insiders"
     )
+
+
+def test_backend_missing_required_hooks_is_rejected(tmp_path):
+    (tmp_path / "badbackend.py").write_text(
+        "API_VERSION = 1\nNAME = 'badbackend'\nBACKEND = 'bad'\ndef match_file(path, info):\n    return False\n"
+    )
+    manager = PluginManager(plugins_dirs=[str(tmp_path)])
+    assert manager.get("badbackend") is None
+    assert any(name == "badbackend.py" for name, _exc in manager.errors)
+
+
+def test_plugin_match_failure_is_reported(tmp_path):
+    from types import SimpleNamespace
+
+    (tmp_path / "brokenmatch.py").write_text(
+        "API_VERSION = 1\nNAME = 'brokenmatch'\ndef match(app):\n    raise RuntimeError('boom')\n"
+    )
+    manager = PluginManager(plugins_dirs=[str(tmp_path)])
+    assert manager.for_app(SimpleNamespace(id="demo", data={})) is None
+    assert any(name == "brokenmatch" and "boom" in str(exc) for name, exc in manager.errors)

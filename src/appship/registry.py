@@ -11,30 +11,103 @@ Every entry keeps the original AppImage-era fields; newer fields are optional:
   source_pinned   true when set by hand with --source (never re-discovered)
 """
 
+import fcntl
 import json
 import os
 import re
 import shutil
 import sys
+import tempfile
 from datetime import datetime
 
 from . import appimage
 from .config import APPLICATIONS_DIR, LOCAL_DIR, VERSIONS_DB_PATH
-from .util import pad
+from .util import AppShipError, pad
+
+_APP_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
 
 
 def now_str():
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
+def validate_app_id(value):
+    """Reject IDs that are not safe as a single path component and registry key."""
+    app_id = str(value or "").strip()
+    if len(app_id) > 128 or app_id in (".", "..") or not _APP_ID_RE.fullmatch(app_id):
+        raise AppShipError(f"无效的应用 ID: {value!r}")
+    return app_id
+
+
 def sanitize_id(name):
     s = re.sub(r"[^\w\-\.]+", "-", strip_channel_qualifiers(name).strip())
-    s = re.sub(r"-+", "-", s).strip("-").lower()
+    s = re.sub(r"-+", "-", s).strip("-.").lower()
     return s or "app"
 
 
 def sanitize_folder_name(name):
     return sanitize_id(name)
+
+
+def is_within(root, path):
+    """True when path resolves inside root (both real paths)."""
+    if not path:
+        return False
+    try:
+        root_real = os.path.realpath(root)
+        path_real = os.path.realpath(path)
+        return path_real != root_real and os.path.commonpath([root_real, path_real]) == root_real
+    except (OSError, ValueError):
+        return False
+
+
+def safe_join(root, *parts):
+    """Join under root, rejecting absolute parts and `..` traversal."""
+    root_abs = os.path.abspath(root)
+    path = os.path.abspath(os.path.join(root_abs, *[str(p) for p in parts]))
+    try:
+        if os.path.commonpath([root_abs, path]) != root_abs:
+            raise AppShipError(f"路径越界: {path}")
+    except ValueError as exc:
+        raise AppShipError(f"路径越界: {path}") from exc
+    return path
+
+
+_HELD_LOCKS = set()
+
+
+def lock_held(db_path):
+    return os.path.abspath(db_path) in _HELD_LOCKS
+
+
+class RegistryLock:
+    """Advisory lock held for the lifetime of one CLI command."""
+
+    def __init__(self, db_path):
+        self.db_path = os.path.abspath(db_path)
+        self.path = self.db_path + ".lock"
+        self.handle = None
+
+    def __enter__(self):
+        os.makedirs(os.path.dirname(self.db_path) or ".", exist_ok=True)
+        self.handle = open(self.path, "a+", encoding="utf-8")
+        try:
+            fcntl.flock(self.handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("⏳ 另一个 appship 进程正在运行，等待其完成...", file=sys.stderr)
+            fcntl.flock(self.handle.fileno(), fcntl.LOCK_EX)
+        _HELD_LOCKS.add(self.db_path)
+        return self
+
+    def __exit__(self, *exc):
+        _HELD_LOCKS.discard(self.db_path)
+        if self.handle is not None:
+            try:
+                fcntl.flock(self.handle.fileno(), fcntl.LOCK_UN)
+            finally:
+                self.handle.close()
+                self.handle = None
+        return False
 
 
 _CHANNEL_WORDS = r"(?:alpha|beta|rc\d*|dev|nightly|preview|canary|insiders|insider|stable)"
@@ -101,7 +174,16 @@ class AppRegistry:
             return {}
         try:
             with open(self.db_path, "r", encoding="utf-8") as f:
-                return json.load(f)
+                data = json.load(f)
+            if not isinstance(data, dict):
+                raise ValueError("registry root is not a JSON object")
+            clean = {}
+            for key, value in data.items():
+                if isinstance(key, str) and isinstance(value, dict):
+                    clean[key] = value
+                else:
+                    print(f"⚠️ 忽略无效注册表条目: {key!r}", file=sys.stderr)
+            return clean
         except Exception as e:
             backup = f"{self.db_path}.corrupt.{datetime.now().strftime('%Y%m%d%H%M%S')}"
             try:
@@ -112,12 +194,34 @@ class AppRegistry:
             return {}
 
     def save(self):
-        os.makedirs(os.path.dirname(self.db_path), exist_ok=True)
-        tmp = self.db_path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(self.db, f, indent=2, ensure_ascii=False)
-            f.write("\n")
-        os.replace(tmp, self.db_path)
+        if lock_held(self.db_path):
+            self._write()
+            return
+        with RegistryLock(self.db_path):
+            self._write()
+
+    def _write(self):
+        directory = os.path.dirname(self.db_path) or "."
+        os.makedirs(directory, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix=f".{os.path.basename(self.db_path)}.", suffix=".tmp", dir=directory)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(self.db, f, indent=2, ensure_ascii=False)
+                f.write("\n")
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, self.db_path)
+            try:
+                dfd = os.open(directory, os.O_DIRECTORY)
+                try:
+                    os.fsync(dfd)
+                finally:
+                    os.close(dfd)
+            except OSError:
+                pass
+        finally:
+            if os.path.exists(tmp):
+                os.remove(tmp)
 
     def _rebase_paths(self):
         """Adapt AppImage paths if the database was copied from another machine or account."""
@@ -232,7 +336,9 @@ class AppRegistry:
         history = self.db.get(app_id, {}).get("history", [])
         history.append({"version": version, "date": now_str(), "file": orig_filename})
         keep = {
-            k: v for k, v in self.db.get(app_id, {}).items() if k in ("update_source", "source_sig", "source_pinned")
+            k: v
+            for k, v in self.db.get(app_id, {}).items()
+            if k in ("update_source", "source_sig", "source_pinned", "preexisting_data")
         }
         entry = {"name": name, "version": version, **fields, "installed_at": now_str(), "history": history}
         if entry.get("kind") in (None, "", "appimage"):

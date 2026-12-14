@@ -15,14 +15,20 @@ import fnmatch
 import os
 import re
 import urllib.parse
+import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
+from functools import cmp_to_key
+from html.parser import HTMLParser
 
 from . import appimage
 from .config import PLUGINS_DIR
 from .util import (
     AppShipError,
+    GitHubRateLimitError,
     clean_version,
     compare_versions,
+    github_token,
+    http_final_url,
     http_json,
     http_request,
     is_prerelease_version,
@@ -90,30 +96,112 @@ class Update:
 # ==============================================================================
 # Source resolvers
 # ==============================================================================
-def github_release(repo, local, ext=".AppImage", hint="", allow_prerelease=None, asset_glob="", kind="appimage"):
-    """Newest release of `repo` that ships an `ext` asset usable on this host."""
-    status, releases = http_json(
-        f"https://api.github.com/repos/{repo}/releases?per_page=40", headers={"Accept": "application/vnd.github+json"}
-    )
-    if status == 404 or not isinstance(releases, list):
-        raise AppShipError(f"GitHub 上找不到仓库 {repo} 的 Release")
-    if allow_prerelease is None:
-        allow_prerelease = is_prerelease_version(local)
+class _AssetsHTMLParser(HTMLParser):
+    """Extract release asset URLs and sha256 digests from GitHub expanded_assets HTML."""
+
+    _SHA256_RE = re.compile(r"sha256:[0-9a-fA-F]{64}")
+
+    def __init__(self):
+        super().__init__()
+        self.assets = {}
+        self._cur_name = ""
+
+    def handle_starttag(self, tag, attrs):
+        attr_map = dict(attrs)
+        if tag == "li":
+            self._cur_name = ""
+            return
+        if tag == "a":
+            href = attr_map.get("href") or ""
+            path = urllib.parse.urlsplit(href).path
+            if "/releases/download/" in path:
+                full_url = urllib.parse.urljoin("https://github.com", href)
+                name = urllib.parse.unquote(urllib.parse.urlsplit(full_url).path.rsplit("/", 1)[-1])
+                if name:
+                    self._cur_name = name
+                    self.assets.setdefault(name, {"name": name, "browser_download_url": full_url, "digest": ""})
+            return
+        if tag == "clipboard-copy" and self._cur_name:
+            val = (attr_map.get("value") or "").strip()
+            if self._SHA256_RE.fullmatch(val) and not self.assets[self._cur_name]["digest"]:
+                self.assets[self._cur_name]["digest"] = val.lower()
+
+    def handle_data(self, data):
+        if self._cur_name and not self.assets[self._cur_name]["digest"]:
+            m = self._SHA256_RE.search(data)
+            if m:
+                self.assets[self._cur_name]["digest"] = m.group(0).lower()
+
+    def handle_endtag(self, tag):
+        if tag == "li":
+            self._cur_name = ""
+
+
+def _parse_github_atom_tags(xml_bytes):
+    """Extract ordered release tags from GitHub's releases.atom XML feed."""
+    try:
+        root = ET.fromstring(xml_bytes)
+    except ET.ParseError as exc:
+        raise AppShipError("无法解析 GitHub releases.atom") from exc
+    tags, seen = [], set()
+    for entry in root.iter():
+        if not entry.tag.endswith("}entry") and entry.tag != "entry":
+            continue
+        tag = ""
+        for child in entry:
+            local_tag = child.tag.rsplit("}", 1)[-1]
+            if local_tag == "link":
+                href = child.attrib.get("href") or ""
+                path = urllib.parse.urlsplit(href).path
+                if "/releases/tag/" in path:
+                    tag = urllib.parse.unquote(path.split("/releases/tag/", 1)[-1].strip("/"))
+                    break
+            elif local_tag == "id" and not tag:
+                text = (child.text or "").strip()
+                if "/" in text:
+                    tag = text.rsplit("/", 1)[-1]
+        if tag and tag not in seen:
+            seen.add(tag)
+            tags.append(tag)
+    return tags
+
+
+def _sort_tags_desc(tags):
+    """Sort tags by parsed version descending, keeping unversioned tags at the end."""
+    known = [(idx, tag, version_from_tag(tag)) for idx, tag in enumerate(tags)]
+    versioned = [(idx, tag, ver) for idx, tag, ver in known if ver != "unknown"]
+    unversioned = [tag for _idx, tag, ver in known if ver == "unknown"]
+
+    def _cmp(a, b):
+        c = compare_versions(b[2], a[2])
+        return c if c != 0 else (a[0] > b[0]) - (a[0] < b[0])
+
+    versioned.sort(key=cmp_to_key(_cmp))
+    return [tag for _idx, tag, _ver in versioned] + unversioned
+
+
+def _pick_release_candidate(tag, assets, ext, hint, asset_glob):
+    names = [n for n in assets if not asset_glob or fnmatch.fnmatch(n, asset_glob)]
+    name = pick_asset(names, ext, hint=hint)
+    if not name:
+        return None
+    version = version_from_tag(tag)
+    if version == "unknown":
+        version = version_from_filename(name)
+    return version, assets[name], assets
+
+
+def _select_github_release(releases, repo, local, ext, hint, allow_prerelease, asset_glob, kind):
+    """Select the newest matching release from `(tag, prerelease, assets)` entries."""
 
     def candidates(include_pre):
         out = []
-        for rel in releases:
-            if rel.get("draft") or (rel.get("prerelease") and not include_pre):
+        for tag, is_pre, assets in releases:
+            if is_pre and not include_pre:
                 continue
-            assets = {a.get("name") or "": a for a in rel.get("assets") or []}
-            names = [n for n in assets if not asset_glob or fnmatch.fnmatch(n, asset_glob)]
-            name = pick_asset(names, ext, hint=hint)
-            if not name:
-                continue
-            version = version_from_tag(rel.get("tag_name"))
-            if version == "unknown":
-                version = version_from_filename(name)
-            out.append((version, rel, assets[name], assets))
+            picked = _pick_release_candidate(tag, assets, ext, hint, asset_glob)
+            if picked:
+                out.append(picked)
         return out
 
     found = candidates(allow_prerelease) or candidates(True)
@@ -123,23 +211,144 @@ def github_release(repo, local, ext=".AppImage", hint="", allow_prerelease=None,
     for item in found[1:]:
         if compare_versions(item[0], best[0]) > 0:
             best = item
-    version, rel, asset, assets = best
+    version, asset, assets = best
     checksums = {}
     digest = asset.get("digest") or ""
     if digest.startswith("sha256:"):
         checksums["sha256"] = digest.split(":", 1)[1]
     elif not digest:
-        checksums.update(_electron_yml_checksum(assets, asset.get("name") or ""))
+        url_name = os.path.basename(
+            urllib.parse.unquote(urllib.parse.urlsplit(asset.get("browser_download_url") or "").path)
+        )
+        target_name = asset.get("name") or url_name
+        checksums.update(_electron_yml_checksum(assets, target_name))
+        if not checksums:
+            checksums.update(_sha256sums_checksum(assets, target_name))
     url = asset.get("browser_download_url") or ""
+    filename = asset.get("name") or os.path.basename(urllib.parse.unquote(urllib.parse.urlsplit(url).path))
     return Update.compare(
         local,
         version,
         download_url=url if url.startswith("https://") else "",
-        filename=asset.get("name") or "",
+        filename=filename,
         checksums=checksums,
         source=f"GitHub Releases ({repo})",
         kind=kind,
     )
+
+
+def _github_release_api(repo, local, ext, hint, allow_prerelease, asset_glob, kind):
+    status, releases = http_json(
+        f"https://api.github.com/repos/{repo}/releases?per_page=40", headers={"Accept": "application/vnd.github+json"}
+    )
+    if status == 404 or not isinstance(releases, list):
+        raise AppShipError(f"GitHub 上找不到仓库 {repo} 的 Release")
+    normalized = [
+        (
+            rel.get("tag_name") or "",
+            bool(rel.get("prerelease")),
+            {a.get("name") or "": a for a in rel.get("assets") or []},
+        )
+        for rel in releases
+        if not rel.get("draft")
+    ]
+    return _select_github_release(normalized, repo, local, ext, hint, allow_prerelease, asset_glob, kind)
+
+
+def _fetch_expanded_assets(repo, tag):
+    encoded_tag = urllib.parse.quote(tag, safe="")
+    status, body, _ = http_request(
+        f"https://github.com/{repo}/releases/expanded_assets/{encoded_tag}",
+        limit=2 * 1024 * 1024,
+    )
+    if status == 404 or not body:
+        return {}
+    parser = _AssetsHTMLParser()
+    parser.feed(body.decode("utf-8", "replace"))
+    parser.close()
+    return parser.assets
+
+
+def _tag_is_prerelease(tag):
+    ver = version_from_tag(tag)
+    return is_prerelease_version(tag if ver == "unknown" else ver)
+
+
+def _github_release_web(repo, local, ext, hint, allow_prerelease, asset_glob, kind):
+    """Fallback GitHub resolver using public web/Atom endpoints without API quota."""
+    web_repo = repo
+    seen_tags = {}
+    saw_release = False
+
+    if not allow_prerelease:
+        status, final_url = http_final_url(f"https://github.com/{repo}/releases/latest")
+        if status == 404:
+            raise AppShipError(f"GitHub 上找不到仓库 {repo} 的 Release")
+        parts = [p for p in urllib.parse.urlsplit(final_url).path.split("/") if p]
+        if len(parts) >= 2:
+            web_repo = f"{parts[0]}/{parts[1]}"
+        if len(parts) >= 5 and parts[2] == "releases" and parts[3] == "tag":
+            saw_release = True
+            latest_tag = urllib.parse.unquote("/".join(parts[4:]))
+            if latest_tag:
+                assets = _fetch_expanded_assets(web_repo, latest_tag)
+                seen_tags[latest_tag] = (False, assets)
+                if _pick_release_candidate(latest_tag, assets, ext, hint, asset_glob):
+                    return _select_github_release(
+                        [(latest_tag, False, assets)], repo, local, ext, hint, allow_prerelease, asset_glob, kind
+                    )
+
+    atom_status, atom_body, _ = http_request(
+        f"https://github.com/{web_repo}/releases.atom",
+        headers={"Accept": "application/atom+xml, application/xml"},
+        limit=512 * 1024,
+    )
+    if atom_status == 404:
+        if saw_release:
+            raise AppShipError(f"{repo} 的 Release 中没有适用于本机的 {ext} 文件")
+        raise AppShipError(f"GitHub 上找不到仓库 {repo} 的 Release")
+    atom_tags = _parse_github_atom_tags(atom_body) if atom_body else []
+    if not atom_tags and not saw_release:
+        raise AppShipError(f"GitHub 上找不到仓库 {repo} 的 Release")
+
+    stable_tags = [t for t in atom_tags if not _tag_is_prerelease(t)]
+    pre_tags = [t for t in atom_tags if _tag_is_prerelease(t)]
+    groups = (
+        [_sort_tags_desc(atom_tags)] if allow_prerelease else [_sort_tags_desc(stable_tags), _sort_tags_desc(pre_tags)]
+    )
+
+    collected = [(t, pre, assets) for t, (pre, assets) in seen_tags.items()]
+    for group in groups:
+        matched_in_group = False
+        for tag in group[:5]:
+            if tag in seen_tags:
+                continue
+            is_pre = _tag_is_prerelease(tag)
+            assets = _fetch_expanded_assets(web_repo, tag)
+            seen_tags[tag] = (is_pre, assets)
+            collected.append((tag, is_pre, assets))
+            if _pick_release_candidate(tag, assets, ext, hint, asset_glob):
+                matched_in_group = True
+                if version_from_tag(tag) != "unknown":
+                    break
+        if matched_in_group:
+            break
+
+    if not collected:
+        raise AppShipError(f"GitHub 上找不到仓库 {repo} 的 Release")
+    return _select_github_release(collected, repo, local, ext, hint, allow_prerelease, asset_glob, kind)
+
+
+def github_release(repo, local, ext=".AppImage", hint="", allow_prerelease=None, asset_glob="", kind="appimage"):
+    """Newest release of `repo` that ships an `ext` asset usable on this host."""
+    if allow_prerelease is None:
+        allow_prerelease = is_prerelease_version(local)
+    if github_token():
+        try:
+            return _github_release_api(repo, local, ext, hint, allow_prerelease, asset_glob, kind)
+        except GitHubRateLimitError:
+            pass
+    return _github_release_web(repo, local, ext, hint, allow_prerelease, asset_glob, kind)
 
 
 def _electron_yml_checksum(assets, filename):
@@ -158,8 +367,61 @@ def _electron_yml_checksum(assets, filename):
     return {}
 
 
-def _parse_builder_yml(text):
-    """Minimal parser for electron-builder latest*.yml / app-update.yml (flat keys + files list)."""
+_HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_BSD_SHA256_RE = re.compile(r"^SHA256\s*\((.+)\)\s*=\s*([0-9a-fA-F]{64})$")
+_SHA256SUMS_NAME_RE = re.compile(r"^(?:sha256sums?|checksums)(?:[._-].*)?(?:\.txt)?$", re.I)
+
+
+def _parse_sha256_text(text, filename, allow_bare=False):
+    lines = [line.strip() for line in text.splitlines() if line.strip() and not line.lstrip().startswith("#")]
+    for line in lines:
+        bsd = _BSD_SHA256_RE.match(line)
+        if bsd and os.path.basename(bsd.group(1).strip()) == filename:
+            return bsd.group(2).lower()
+        parts = line.split(None, 1)
+        if len(parts) == 2 and _HEX64_RE.fullmatch(parts[0]):
+            entry = parts[1].strip().lstrip("*")
+            if os.path.basename(entry) == filename:
+                return parts[0].lower()
+    if allow_bare and len(lines) == 1 and _HEX64_RE.fullmatch(lines[0]):
+        return lines[0].lower()
+    return ""
+
+
+def _sha256sums_checksum(assets, filename):
+    """sha256 for `filename` from a sidecar `<file>.sha256*` or `SHA256SUMS*` release asset."""
+    if not filename:
+        return {}
+    low_target = filename.lower()
+    sidecars = []
+    manifests = []
+    for name, a in assets.items():
+        url = a.get("browser_download_url", "")
+        if not url.startswith("https://"):
+            continue
+        low = name.lower()
+        if low in (f"{low_target}.sha256", f"{low_target}.sha256sum", f"{low_target}.sha256.txt"):
+            sidecars.append((url, True))
+        elif _SHA256SUMS_NAME_RE.fullmatch(name):
+            manifests.append((url, False))
+    for url, allow_bare in sidecars + manifests:
+        try:
+            status, body, _ = http_request(url, limit=131072)
+        except AppShipError:
+            continue
+        if status != 200 or not body:
+            continue
+        digest = _parse_sha256_text(body.decode("utf-8", "replace"), filename, allow_bare=allow_bare)
+        if digest:
+            return {"sha256": digest}
+    return {}
+
+
+def parse_yaml_manifest(text):
+    """Parse electron-builder latest*.yml / app-update.yml / manifest YAML (flat keys + files list).
+
+    Public for app plugins that poll a manifest with the same shape.
+    """
     out, files, cur = {}, {}, None
     for raw in text.splitlines():
         line = raw.rstrip()
@@ -182,23 +444,49 @@ def _parse_builder_yml(text):
     return out
 
 
+# Internal name used by the built-in resolvers.
+_parse_builder_yml = parse_yaml_manifest
+
+
 def electron_generic(base_url, local, channel="latest"):
     """electron-builder 'generic' provider: <url>/<channel>-linux.yml."""
     base = base_url.rstrip("/") + "/"
     _, body, _ = http_request(urllib.parse.urljoin(base, f"{channel}-linux.yml"), limit=65536)
     info = _parse_builder_yml(body.decode("utf-8", "replace"))
     version = clean_version(info.get("version"))
-    path = info.get("path") or next((f for f in info["files"] if f.lower().endswith(".appimage")), "")
-    if version == "unknown" or not path:
+    legacy_path = info.get("path") or ""
+    files = info.get("files") or {}
+    target = ""
+    if files:
+        if legacy_path in files:
+            target = legacy_path
+        elif legacy_path:
+            want_base = os.path.basename(legacy_path)
+            target = next(
+                (f for f in files if os.path.basename(urllib.parse.urlsplit(f).path) == want_base),
+                "",
+            )
+        if not target:
+            target = next(
+                (f for f in files if urllib.parse.urlsplit(f).path.lower().endswith(".appimage")),
+                next(iter(files)),
+            )
+    else:
+        target = legacy_path
+    if version == "unknown" or not target:
         raise AppShipError("electron 更新文件中没有版本信息")
-    rel = path if path.startswith(("https://", "http://")) else urllib.parse.quote(path, safe="/:@!$&'()*+,;=-._~")
-    url = urllib.parse.urljoin(base, rel)
-    sha = info["files"].get(path) or info.get("sha512", "")
+    if target.startswith(("https://", "http://")):
+        url = target.replace(" ", "%20")
+    else:
+        rel = urllib.parse.quote(target, safe="/:@!$&'()*+,;=-._~")
+        url = urllib.parse.urljoin(base, rel)
+    sha = files.get(target) or info.get("sha512", "")
+    filename = os.path.basename(urllib.parse.unquote(urllib.parse.urlsplit(url).path)) or os.path.basename(target)
     return Update.compare(
         local,
         version,
         download_url=url if url.startswith("https://") else "",
-        filename=os.path.basename(path),
+        filename=filename,
         checksums={"sha512": sha},
         source="electron 更新源",
         kind="appimage",
@@ -327,7 +615,7 @@ def discover_source(app):
         return {"type": "github", "repo": repo, "via": "metainfo"}
 
     for exe in _main_executables(files, members, app):
-        repo = _pick_repo(appimage.read_member(path, exe, limit=320 * 1024 * 1024), app)
+        repo = _pick_repo(appimage.read_member(path, exe, limit=64 * 1024 * 1024), app)
         if repo:
             return {"type": "github", "repo": repo, "via": f"binary:{exe}"}
     return {"type": "none", "detail": "未找到内嵌更新信息或 GitHub 仓库"}
@@ -389,6 +677,8 @@ class UpdateChecker:
             res = Update.error(str(exc), local=app.version)
             if not app.data.get("source_pinned"):
                 cache = {"update_source": src, "source_sig": ""}  # retry discovery next time
+        except Exception as exc:  # transport/library bug: report one app, keep the run alive
+            res = Update.error(f"检查失败: {exc!r}", local=app.version)
         if src.get("type") == "github" and not res.source:
             res.source = f"GitHub ({src['repo']})"
         if src.get("via") and res.source and src["type"] != "none":

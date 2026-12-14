@@ -3,11 +3,12 @@
 import glob
 import os
 import shutil
+import sys
 
 from . import appimage, desktop
 from .config import APPLICATIONS_DIR, ICONS_DIR, LOCAL_DIR
-from .registry import App, now_str, sanitize_folder_name, sanitize_id
-from .util import clean_version
+from .registry import App, is_within, now_str, safe_join, sanitize_id, validate_app_id
+from .util import AppShipError, clean_version
 
 
 def _fallback_meta(data, app_id):
@@ -48,13 +49,20 @@ def repair(registry, query=None, plugins=None):
         name = data.get("name", app_id)
         plugin = plugins.for_app(App(app_id, data)) if plugins else None
         plugin_id = plugin._call("app_id", {"app_name": name, "version": data.get("version", "")}) if plugin else None
-        canonical_id = plugin_id or sanitize_id(name)
-        canonical_folder = canonical_id if plugin_id else sanitize_folder_name(name)
+        try:
+            canonical_id = validate_app_id(plugin_id or sanitize_id(name))
+        except AppShipError as exc:
+            print(f"  ⚠️ 跳过无效应用 ID {name!r}: {exc}", file=sys.stderr)
+            continue
+        canonical_folder = canonical_id
         cur_folder = data.get("folder", canonical_folder)
         cur_folder_path = data.get("folder_path") or os.path.join(LOCAL_DIR, cur_folder)
+        if cur_folder_path and not is_within(LOCAL_DIR, cur_folder_path):
+            print(f"  ⚠️ 跳过越界应用目录: {cur_folder_path}", file=sys.stderr)
+            continue
 
         if cur_folder != canonical_folder:
-            new_path = os.path.join(LOCAL_DIR, canonical_folder)
+            new_path = safe_join(LOCAL_DIR, canonical_folder)
             if os.path.exists(cur_folder_path) and not os.path.exists(new_path):
                 try:
                     shutil.move(cur_folder_path, new_path)
